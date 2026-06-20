@@ -538,7 +538,7 @@ func (m model) header() string {
 	}
 
 	lines := []string{
-		accentStyle.Render("◆ ") + titleStyle.Render("OpenCode Manager") + mutedStyle.Render("  Bubble Tea TUI"),
+		accentStyle.Render("◆ ") + titleStyle.Render("OpenCode Manager"),
 		fmt.Sprintf("DB: %s | size: %s | filter: %s", m.dbPath, formatBytesSI(m.data.DBSizeBytes), m.filterLabel()),
 		strings.Join(tabViews, " "),
 	}
