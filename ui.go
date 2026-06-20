@@ -22,7 +22,11 @@ const (
 	tabVacuum
 )
 
+const activityTickInterval = 120 * time.Millisecond
+
 var tabs = []string{"Overview", "Sessions", "Cost", "Tokens", "Models", "Storage", "Tools", "Cleanup", "Vacuum"}
+
+var spinnerFrames = []string{"|", "/", "-", "\\"}
 
 var filters = []struct {
 	label string
@@ -73,6 +77,9 @@ type model struct {
 
 	confirm *pendingAction
 	status  string
+
+	spinnerFrame    int
+	activityStarted time.Time
 }
 
 type pendingAction struct {
@@ -94,6 +101,8 @@ type actionDoneMsg struct {
 	reload  bool
 }
 
+type activityTickMsg time.Time
+
 type filteredData struct {
 	sessions []Session
 	messages []Message
@@ -112,19 +121,20 @@ type sessionRollup struct {
 
 func newModel(dbPath string) model {
 	return model{
-		dbPath:        dbPath,
-		loading:       true,
-		width:         100,
-		height:        30,
-		ageThreshold:  90,
-		sizeThreshold: 100,
-		selected:      make(map[string]bool),
-		status:        "Loading OpenCode data...",
+		dbPath:          dbPath,
+		loading:         true,
+		width:           100,
+		height:          30,
+		ageThreshold:    90,
+		sizeThreshold:   100,
+		selected:        make(map[string]bool),
+		status:          "Loading OpenCode data...",
+		activityStarted: time.Now(),
 	}
 }
 
 func (m model) Init() tea.Cmd {
-	return loadDatasetCmd(m.dbPath)
+	return tea.Batch(loadDatasetCmd(m.dbPath), activityTickCmd())
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -136,6 +146,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case dataLoadedMsg:
 		m.loading = false
+		m.activityStarted = time.Time{}
 		if msg.err != nil {
 			m.err = msg.err
 			m.ready = false
@@ -152,6 +163,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case actionDoneMsg:
 		m.busy = false
+		m.activityStarted = time.Time{}
 		m.confirm = nil
 		if msg.err != nil {
 			m.status = "Error: " + msg.err.Error()
@@ -160,7 +172,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.status = msg.summary
 		if msg.reload {
 			m.loading = true
-			return m, loadDatasetCmd(m.dbPath)
+			m.activityStarted = time.Now()
+			return m, tea.Batch(loadDatasetCmd(m.dbPath), activityTickCmd())
+		}
+		return m, nil
+	case activityTickMsg:
+		if m.loading || m.busy {
+			m.spinnerFrame++
+			return m, activityTickCmd()
 		}
 		return m, nil
 	case tea.KeyMsg:
@@ -172,7 +191,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m model) View() string {
 	if m.loading && !m.ready {
-		return titleStyle.Render("OpenCode Manager") + "\n\n" + m.status + "\n"
+		lines := []string{
+			titleStyle.Render("OpenCode Manager"),
+			"",
+			fmt.Sprintf("%s %s", m.activityIndicator(), m.status),
+			mutedStyle.Render("DB: " + m.dbPath),
+			mutedStyle.Render("Elapsed: " + m.activityElapsed()),
+			mutedStyle.Render("Large OpenCode databases can take a moment."),
+		}
+		return strings.Join(lines, "\n") + "\n"
 	}
 
 	if m.err != nil && !m.ready {
@@ -216,6 +243,12 @@ func loadDatasetCmd(dbPath string) tea.Cmd {
 		data, err := LoadDataset(dbPath)
 		return dataLoadedMsg{data: data, err: err}
 	}
+}
+
+func activityTickCmd() tea.Cmd {
+	return tea.Tick(activityTickInterval, func(t time.Time) tea.Msg {
+		return activityTickMsg(t)
+	})
 }
 
 func deleteSessionsCmd(dbPath string, ids []string, sizeMB float64) tea.Cmd {
@@ -262,7 +295,8 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "r":
 		m.loading = true
 		m.status = "Refreshing data..."
-		return m, loadDatasetCmd(m.dbPath)
+		m.activityStarted = time.Now()
+		return m, tea.Batch(loadDatasetCmd(m.dbPath), activityTickCmd())
 	case "tab", "right", "l":
 		m.tab = (m.tab + 1) % len(tabs)
 		m.resetCursor()
@@ -319,14 +353,19 @@ func (m model) handleConfirmKey(key string) (tea.Model, tea.Cmd) {
 		action := m.confirm
 		m.confirm = nil
 		m.busy = true
+		m.activityStarted = time.Now()
 		m.status = "Running " + action.kind + "..."
+		var cmd tea.Cmd
 		switch action.kind {
 		case "delete":
-			return m, deleteSessionsCmd(m.dbPath, action.ids, action.sizeMB)
+			cmd = deleteSessionsCmd(m.dbPath, action.ids, action.sizeMB)
 		case "vacuum-direct":
-			return m, vacuumCmd(m.dbPath, "direct")
+			cmd = vacuumCmd(m.dbPath, "direct")
 		case "vacuum-ramdisk":
-			return m, vacuumCmd(m.dbPath, "ramdisk")
+			cmd = vacuumCmd(m.dbPath, "ramdisk")
+		}
+		if cmd != nil {
+			return m, tea.Batch(cmd, activityTickCmd())
 		}
 	}
 
@@ -433,15 +472,30 @@ func (m model) header() string {
 		fmt.Sprintf("DB: %s | size: %s | filter: %s", m.dbPath, formatBytesSI(m.data.DBSizeBytes), m.filterLabel()),
 		strings.Join(tabViews, ""),
 	}
-	if m.busy {
-		lines = append(lines, warnStyle.Render(m.status))
+	status := m.status
+	if m.loading || m.busy {
+		status = fmt.Sprintf("%s %s (%s)", m.activityIndicator(), m.status, m.activityElapsed())
+	}
+	if m.busy || m.loading {
+		lines = append(lines, warnStyle.Render(status))
 	} else if strings.HasPrefix(m.status, "Error:") {
-		lines = append(lines, errorStyle.Render(m.status))
+		lines = append(lines, errorStyle.Render(status))
 	} else {
-		lines = append(lines, mutedStyle.Render(m.status))
+		lines = append(lines, mutedStyle.Render(status))
 	}
 
 	return strings.Join(lines, "\n")
+}
+
+func (m model) activityIndicator() string {
+	return spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
+}
+
+func (m model) activityElapsed() string {
+	if m.activityStarted.IsZero() {
+		return "0s"
+	}
+	return time.Since(m.activityStarted).Round(time.Second).String()
 }
 
 func (m model) footer() string {
