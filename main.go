@@ -11,7 +11,7 @@ import (
 func main() {
 	dbPath := flag.String("db", defaultDBPath(), "path to the OpenCode SQLite database")
 	checkOnly := flag.Bool("check", false, "load the database and print a summary without starting the TUI")
-	noAltScreen := flag.Bool("no-alt-screen", false, "run without Bubble Tea's alternate screen")
+	noAltScreen := flag.Bool("no-alt-screen", false, "run without the alternate terminal screen")
 	flag.Parse()
 
 	if *checkOnly {

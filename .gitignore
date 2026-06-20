@@ -1,3 +1,6 @@
+# macOS metadata
+.DS_Store
+
 # Local OpenCode state
 .opencode/
 
@@ -6,6 +9,10 @@ bin/
 coverage.out
 *.test
 opencode-manager
+
+# Generated demo databases
+demo/*.db
+demo/*.db-*
 
 # Python legacy/cache files
 __pycache__/

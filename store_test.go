@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -78,6 +79,18 @@ func TestNormalizedTokenTotalFallsBackToTotal(t *testing.T) {
 	}
 	if got := normalizedTokenTotal(1, 2, 3, 42); got != 6 {
 		t.Fatalf("calculated total = %v, want 6", got)
+	}
+}
+
+func TestSQLiteFileURIUsesAbsolutePathForRelativePaths(t *testing.T) {
+	t.Parallel()
+
+	uri := sqliteFileURI(filepath.Join("demo", "opencode.db"), map[string]string{"mode": "ro"})
+	if !strings.HasPrefix(uri, "file:///") {
+		t.Fatalf("sqlite URI = %q, want absolute file URI", uri)
+	}
+	if strings.Contains(uri, "file://demo") {
+		t.Fatalf("sqlite URI = %q, should not treat relative path segment as authority", uri)
 	}
 }
 

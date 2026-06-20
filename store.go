@@ -201,6 +201,10 @@ func openSQLite(dbPath string, readOnly bool) (*sql.DB, error) {
 }
 
 func sqliteFileURI(dbPath string, params map[string]string) string {
+	if absolutePath, err := filepath.Abs(dbPath); err == nil {
+		dbPath = absolutePath
+	}
+
 	uri := url.URL{Scheme: "file", Path: dbPath}
 	query := uri.Query()
 	for key, value := range params {
