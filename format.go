@@ -7,6 +7,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"charm.land/bubbles/v2/progress"
+	"charm.land/lipgloss/v2"
 )
 
 type barRow struct {
@@ -123,52 +126,6 @@ func padRight(value string, width int) string {
 	return value + strings.Repeat(" ", padding)
 }
 
-func renderTable(headers []string, rows [][]string, widths []int, cursor int, selected map[int]bool) string {
-	var builder strings.Builder
-
-	builder.WriteString("  ")
-	for index, header := range headers {
-		if index > 0 {
-			builder.WriteString("  ")
-		}
-		builder.WriteString(padRight(header, widths[index]))
-	}
-	builder.WriteByte('\n')
-
-	builder.WriteString("  ")
-	for index, width := range widths {
-		if index > 0 {
-			builder.WriteString("  ")
-		}
-		builder.WriteString(strings.Repeat("─", width))
-	}
-	builder.WriteByte('\n')
-
-	for rowIndex, row := range rows {
-		marker := "  "
-		if rowIndex == cursor {
-			marker = "▶ "
-		}
-		if selected[rowIndex] {
-			marker = "✓ "
-			if rowIndex == cursor {
-				marker = "● "
-			}
-		}
-
-		builder.WriteString(marker)
-		for columnIndex, cell := range row {
-			if columnIndex > 0 {
-				builder.WriteString("  ")
-			}
-			builder.WriteString(padRight(cell, widths[columnIndex]))
-		}
-		builder.WriteByte('\n')
-	}
-
-	return strings.TrimRight(builder.String(), "\n")
-}
-
 func renderBars(rows []barRow, width int) string {
 	if len(rows) == 0 {
 		return "  no data"
@@ -272,15 +229,15 @@ func renderGauge(label string, value, maxValue float64, width int) string {
 		barWidth = 8
 	}
 
-	filled := int(math.Round(percent * float64(barWidth)))
-	if value > 0 && filled == 0 {
-		filled = 1
-	}
-	if filled > barWidth {
-		filled = barWidth
-	}
+	gauge := progress.New(
+		progress.WithWidth(barWidth+7),
+		progress.WithFillCharacters(progress.DefaultFullCharFullBlock, progress.DefaultEmptyCharBlock),
+		progress.WithColors(lipgloss.Color("#5fd7af"), lipgloss.Color("#ffaf5f")),
+		progress.WithScaled(true),
+	)
+	gauge.PercentFormat = " %5.1f%%"
 
-	return fmt.Sprintf("  %s  %s%s  %5.1f%%", padRight(label, labelWidth), strings.Repeat("█", filled), strings.Repeat("░", barWidth-filled), percent*100)
+	return fmt.Sprintf("  %s  %s", padRight(label, labelWidth), gauge.ViewAs(percent))
 }
 
 func topCounts(counts map[string]int, limit int) []countRow {

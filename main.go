@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 func main() {
@@ -36,12 +36,10 @@ func main() {
 		return
 	}
 
-	options := []tea.ProgramOption{}
-	if !*noAltScreen {
-		options = append(options, tea.WithAltScreen())
-	}
+	model := newModel(*dbPath)
+	model.altScreen = !*noAltScreen
 
-	program := tea.NewProgram(newModel(*dbPath), options...)
+	program := tea.NewProgram(model)
 	if _, err := program.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "opencode-manager: %v\n", err)
 		os.Exit(1)

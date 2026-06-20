@@ -1,6 +1,6 @@
 # OpenCode Manager
 
-Terminal analytics and maintenance UI for the local OpenCode SQLite database.
+Terminal analytics and maintenance UI for the local OpenCode SQLite database, built with Charm v2 Bubble Tea, Bubbles, and Lip Gloss.
 
 ## Run
 
@@ -27,6 +27,8 @@ go run . --check
 - `f`: cycle date filters
 - `s`: cycle sort mode on table screens
 - `j` / `k`: move table cursor
+- `pgup` / `pgdown`: page through tables and scrollable dashboards
+- `?`: toggle the expanded Bubbles help footer
 - `r`: reload database data
 - `q`: quit
 

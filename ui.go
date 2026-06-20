@@ -2,12 +2,18 @@ package main
 
 import (
 	"fmt"
+	"image/color"
 	"sort"
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/help"
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/table"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
 const (
@@ -22,11 +28,7 @@ const (
 	tabVacuum
 )
 
-const activityTickInterval = 120 * time.Millisecond
-
 var tabs = []string{"Overview", "Sessions", "Cost", "Tokens", "Models", "Storage", "Tools", "Cleanup", "Vacuum"}
-
-var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 var filters = []struct {
 	label string
@@ -72,9 +74,9 @@ type model struct {
 	height int
 	tab    int
 
+	altScreen bool
+
 	filterIndex int
-	cursor      int
-	offset      int
 
 	sessionSort   int
 	cleanupSort   int
@@ -85,7 +87,11 @@ type model struct {
 	confirm *pendingAction
 	status  string
 
-	spinnerFrame    int
+	help            help.Model
+	spinner         spinner.Model
+	body            viewport.Model
+	sessionsTable   table.Model
+	cleanupTable    table.Model
 	activityStarted time.Time
 }
 
@@ -108,8 +114,6 @@ type actionDoneMsg struct {
 	reload  bool
 }
 
-type activityTickMsg time.Time
-
 type filteredData struct {
 	sessions []Session
 	messages []Message
@@ -130,25 +134,33 @@ type metricCard struct {
 	Label  string
 	Value  string
 	Detail string
-	Color  lipgloss.Color
+	Color  color.Color
 }
 
 func newModel(dbPath string) model {
-	return model{
+	m := model{
 		dbPath:          dbPath,
 		loading:         true,
+		altScreen:       true,
 		width:           100,
 		height:          30,
 		ageThreshold:    90,
 		sizeThreshold:   100,
 		selected:        make(map[string]bool),
 		status:          "Loading OpenCode data...",
+		help:            newHelp(),
+		spinner:         newSpinner(),
+		body:            newViewport(100, 20),
+		sessionsTable:   newTable(sessionTableColumns(100)),
+		cleanupTable:    newTable(cleanupTableColumns(100)),
 		activityStarted: time.Now(),
 	}
+	m.resizeComponents()
+	return m
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(loadDatasetCmd(m.dbPath), activityTickCmd())
+	return tea.Batch(loadDatasetCmd(m.dbPath), m.spinner.Tick)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -156,7 +168,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		m.clampCursor()
+		m.resizeComponents()
 		return m, nil
 	case dataLoadedMsg:
 		m.loading = false
@@ -173,7 +185,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.data = msg.data
 		m.status = fmt.Sprintf("Loaded %s: %s sessions, %s messages, %s step finishes.", formatDateTime(msg.data.LoadedAt), formatInt(int64(len(msg.data.Sessions))), formatInt(int64(len(msg.data.Messages))), formatInt(int64(len(msg.data.Steps))))
 		m.pruneSelection()
-		m.clampCursor()
+		m.refreshTables()
+		m.refreshBodyViewport()
 		return m, nil
 	case actionDoneMsg:
 		m.busy = false
@@ -187,23 +200,30 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.reload {
 			m.loading = true
 			m.activityStarted = time.Now()
-			return m, tea.Batch(loadDatasetCmd(m.dbPath), activityTickCmd())
+			return m, tea.Batch(loadDatasetCmd(m.dbPath), m.spinner.Tick)
 		}
 		return m, nil
-	case activityTickMsg:
+	case spinner.TickMsg:
 		if m.loading || m.busy {
-			m.spinnerFrame++
-			return m, activityTickCmd()
+			var cmd tea.Cmd
+			m.spinner, cmd = m.spinner.Update(msg)
+			return m, cmd
 		}
 		return m, nil
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
 
 	return m, nil
 }
 
-func (m model) View() string {
+func (m model) View() tea.View {
+	view := tea.NewView(m.viewString())
+	view.AltScreen = m.altScreen
+	return view
+}
+
+func (m model) viewString() string {
 	if m.loading && !m.ready {
 		lines := []string{
 			accentStyle.Render("◆ ") + titleStyle.Render("OpenCode Manager"),
@@ -223,27 +243,7 @@ func (m model) View() string {
 
 	var parts []string
 	parts = append(parts, m.header())
-
-	switch m.tab {
-	case tabOverview:
-		parts = append(parts, m.viewOverview())
-	case tabSessions:
-		parts = append(parts, m.viewSessions())
-	case tabCost:
-		parts = append(parts, m.viewCost())
-	case tabTokens:
-		parts = append(parts, m.viewTokens())
-	case tabModels:
-		parts = append(parts, m.viewModels())
-	case tabStorage:
-		parts = append(parts, m.viewStorage())
-	case tabTools:
-		parts = append(parts, m.viewTools())
-	case tabCleanup:
-		parts = append(parts, m.viewCleanup())
-	case tabVacuum:
-		parts = append(parts, m.viewVacuum())
-	}
+	parts = append(parts, m.viewBody())
 
 	if m.confirm != nil {
 		parts = append(parts, warnStyle.Render(m.confirm.title)+"\n"+m.confirm.detail+"\nType y to confirm, n or esc to cancel.")
@@ -253,17 +253,44 @@ func (m model) View() string {
 	return strings.Join(parts, "\n\n")
 }
 
+func (m model) currentBody() string {
+	switch m.tab {
+	case tabOverview:
+		return m.viewOverview()
+	case tabSessions:
+		return m.viewSessions()
+	case tabCost:
+		return m.viewCost()
+	case tabTokens:
+		return m.viewTokens()
+	case tabModels:
+		return m.viewModels()
+	case tabStorage:
+		return m.viewStorage()
+	case tabTools:
+		return m.viewTools()
+	case tabCleanup:
+		return m.viewCleanup()
+	case tabVacuum:
+		return m.viewVacuum()
+	default:
+		return ""
+	}
+}
+
+func (m model) viewBody() string {
+	body := m.body
+	body.SetWidth(m.width)
+	body.SetHeight(m.bodyHeight())
+	body.SetContent(m.currentBody())
+	return body.View()
+}
+
 func loadDatasetCmd(dbPath string) tea.Cmd {
 	return func() tea.Msg {
 		data, err := LoadDataset(dbPath)
 		return dataLoadedMsg{data: data, err: err}
 	}
-}
-
-func activityTickCmd() tea.Cmd {
-	return tea.Tick(activityTickInterval, func(t time.Time) tea.Msg {
-		return activityTickMsg(t)
-	})
 }
 
 func deleteSessionsCmd(dbPath string, ids []string, sizeMB float64) tea.Cmd {
@@ -298,73 +325,86 @@ func vacuumCmd(dbPath, method string) tea.Cmd {
 	}
 }
 
-func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	key := msg.String()
+func (m model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.confirm != nil {
-		return m.handleConfirmKey(key)
+		return m.handleConfirmKey(msg)
 	}
 
-	switch key {
-	case "ctrl+c", "q":
+	switch {
+	case key.Matches(msg, keys.Quit):
 		return m, tea.Quit
-	case "r":
+	case key.Matches(msg, keys.ToggleHelp):
+		m.help.ShowAll = !m.help.ShowAll
+		return m, nil
+	case key.Matches(msg, keys.Refresh):
 		m.loading = true
 		m.status = "Refreshing data..."
 		m.activityStarted = time.Now()
-		return m, tea.Batch(loadDatasetCmd(m.dbPath), activityTickCmd())
-	case "tab", "right", "l":
+		return m, tea.Batch(loadDatasetCmd(m.dbPath), m.spinner.Tick)
+	case key.Matches(msg, keys.NextTab):
 		m.tab = (m.tab + 1) % len(tabs)
-		m.resetCursor()
-	case "shift+tab", "left", "h":
+		m.resetNavigation()
+		return m, nil
+	case key.Matches(msg, keys.PreviousTab):
 		m.tab = (m.tab - 1 + len(tabs)) % len(tabs)
-		m.resetCursor()
-	case "f":
+		m.resetNavigation()
+		return m, nil
+	case key.Matches(msg, keys.Filter):
 		m.filterIndex = (m.filterIndex + 1) % len(filters)
-		m.resetCursor()
+		m.resetNavigation()
+		m.refreshTables()
+		m.refreshBodyViewport()
 		m.status = "Filter: " + m.filterLabel()
-	case "s":
+		return m, nil
+	case key.Matches(msg, keys.Sort):
 		if m.tab == tabCleanup {
 			m.cleanupSort = (m.cleanupSort + 1) % len(cleanupSortLabels)
-			m.resetCursor()
+			m.cleanupTable.SetCursor(0)
+			m.refreshCleanupTable()
 			m.status = "Cleanup sort: " + cleanupSortLabels[m.cleanupSort]
 		} else if m.tab == tabSessions {
 			m.sessionSort = (m.sessionSort + 1) % len(sessionSortLabels)
-			m.resetCursor()
+			m.sessionsTable.SetCursor(0)
+			m.refreshSessionTable()
 			m.status = "Session sort: " + sessionSortLabels[m.sessionSort]
 		}
-	case "down", "j":
-		m.moveCursor(1)
-	case "up", "k":
-		m.moveCursor(-1)
-	case "pgdown":
-		m.moveCursor(m.pageSize())
-	case "pgup":
-		m.moveCursor(-m.pageSize())
-	case "home":
-		m.cursor = 0
-		m.offset = 0
-	case "end":
-		m.cursor = maxInt(0, m.currentRowCount()-1)
-		m.ensureCursorVisible()
-	default:
-		if m.tab == tabCleanup {
-			return m.handleCleanupKey(key)
+		return m, nil
+	}
+
+	if m.tab == tabCleanup {
+		if updated, cmd, handled := m.handleCleanupKey(msg); handled {
+			return updated, cmd
 		}
-		if m.tab == tabVacuum {
-			return m.handleVacuumKey(key)
+		var cmd tea.Cmd
+		m.cleanupTable, cmd = m.cleanupTable.Update(msg)
+		return m, cmd
+	}
+
+	if m.tab == tabSessions {
+		var cmd tea.Cmd
+		m.sessionsTable, cmd = m.sessionsTable.Update(msg)
+		return m, cmd
+	}
+
+	if m.tab == tabVacuum {
+		if updated, cmd, handled := m.handleVacuumKey(msg); handled {
+			return updated, cmd
 		}
 	}
 
-	return m, nil
+	m.refreshBodyViewport()
+	var cmd tea.Cmd
+	m.body, cmd = m.body.Update(msg)
+	return m, cmd
 }
 
-func (m model) handleConfirmKey(key string) (tea.Model, tea.Cmd) {
-	switch key {
-	case "esc", "n":
+func (m model) handleConfirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch {
+	case key.Matches(msg, keys.Cancel):
 		m.confirm = nil
 		m.status = "Cancelled."
 		return m, nil
-	case "y":
+	case key.Matches(msg, keys.Confirm):
 		action := m.confirm
 		m.confirm = nil
 		m.busy = true
@@ -380,74 +420,89 @@ func (m model) handleConfirmKey(key string) (tea.Model, tea.Cmd) {
 			cmd = vacuumCmd(m.dbPath, "ramdisk")
 		}
 		if cmd != nil {
-			return m, tea.Batch(cmd, activityTickCmd())
+			return m, tea.Batch(cmd, m.spinner.Tick)
 		}
 	}
 
 	return m, nil
 }
 
-func (m model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
-	switch key {
-	case " ":
+func (m model) handleCleanupKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
+	switch {
+	case key.Matches(msg, keys.Select):
 		rows := m.cleanupRows()
-		if m.cursor >= 0 && m.cursor < len(rows) {
-			id := rows[m.cursor].session.ID
+		cursor := m.cleanupTable.Cursor()
+		if cursor >= 0 && cursor < len(rows) {
+			id := rows[cursor].session.ID
 			if m.selected[id] {
 				delete(m.selected, id)
 			} else {
 				m.selected[id] = true
 			}
+			m.refreshCleanupTable()
 		}
-	case "c":
+		return m, nil, true
+	case key.Matches(msg, keys.ClearSelection):
 		m.selected = make(map[string]bool)
+		m.refreshCleanupTable()
 		m.status = "Selection cleared."
-	case "a":
+		return m, nil, true
+	case key.Matches(msg, keys.DeleteArchived):
 		m.confirmDelete("archived sessions", m.archivedCandidates())
-	case "o":
+		return m, nil, true
+	case key.Matches(msg, keys.DeleteOld):
 		m.confirmDelete(fmt.Sprintf("sessions older than %d days", m.ageThreshold), m.oldCandidates())
-	case "b":
+		return m, nil, true
+	case key.Matches(msg, keys.DeleteLarge):
 		m.confirmDelete(fmt.Sprintf("sessions larger than %.0f MB", m.sizeThreshold), m.largeCandidates())
-	case "x":
+		return m, nil, true
+	case key.Matches(msg, keys.DeleteSelected):
 		m.confirmDelete("selected sessions", m.selectedCandidates())
-	case "+", "=":
+		return m, nil, true
+	case key.Matches(msg, keys.AgeUp):
 		m.ageThreshold += 7
 		m.status = fmt.Sprintf("Age threshold: %d days", m.ageThreshold)
-	case "-", "_":
+		return m, nil, true
+	case key.Matches(msg, keys.AgeDown):
 		if m.ageThreshold > 7 {
 			m.ageThreshold -= 7
 		}
 		m.status = fmt.Sprintf("Age threshold: %d days", m.ageThreshold)
-	case ".", ">":
+		return m, nil, true
+	case key.Matches(msg, keys.SizeUp):
 		m.sizeThreshold += 25
 		m.status = fmt.Sprintf("Size threshold: %.0f MB", m.sizeThreshold)
-	case ",", "<":
+		return m, nil, true
+	case key.Matches(msg, keys.SizeDown):
 		if m.sizeThreshold > 25 {
 			m.sizeThreshold -= 25
 		}
 		m.status = fmt.Sprintf("Size threshold: %.0f MB", m.sizeThreshold)
+		return m, nil, true
 	}
 
-	return m, nil
+	return m, nil, false
 }
 
-func (m model) handleVacuumKey(key string) (tea.Model, tea.Cmd) {
-	switch key {
-	case "v":
+func (m model) handleVacuumKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
+	switch {
+	case key.Matches(msg, keys.DirectVacuum):
 		m.confirm = &pendingAction{
 			kind:   "vacuum-direct",
 			title:  "Confirm direct vacuum",
 			detail: fmt.Sprintf("This writes a compacted database next to the original, swaps it in, and removes the backup. Estimated live data: %s. Free disk: %s.", formatBytesSI(m.data.Vacuum.LiveBytes), formatBytesSI(m.data.Vacuum.FreeDiskBytes)),
 		}
-	case "m":
+		return m, nil, true
+	case key.Matches(msg, keys.RAMDiskVacuum):
 		m.confirm = &pendingAction{
 			kind:   "vacuum-ramdisk",
 			title:  "Confirm RAM disk vacuum",
 			detail: fmt.Sprintf("This creates a temporary macOS RAM disk, vacuums into memory, then swaps the compacted DB into place. Estimated live data: %s.", formatBytesSI(m.data.Vacuum.LiveBytes)),
 		}
+		return m, nil, true
 	}
 
-	return m, nil
+	return m, nil, false
 }
 
 func (m *model) confirmDelete(label string, candidates []sessionRollup) {
@@ -503,7 +558,7 @@ func (m model) header() string {
 }
 
 func (m model) activityIndicator() string {
-	return spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
+	return m.spinner.View()
 }
 
 func (m model) activityElapsed() string {
@@ -514,17 +569,9 @@ func (m model) activityElapsed() string {
 }
 
 func (m model) footer() string {
-	keys := "tab/shift+tab switch | f filter | r refresh | q quit"
-	if m.tab == tabSessions {
-		keys += " | s sort | j/k move"
-	}
-	if m.tab == tabCleanup {
-		keys += " | s sort | space select | x delete selected | a archived | o old | b large | +/- age | ,/. size"
-	}
-	if m.tab == tabVacuum {
-		keys += " | v direct vacuum | m RAM disk vacuum"
-	}
-	return mutedStyle.Render(keys)
+	helpView := m.help
+	helpView.SetWidth(m.width)
+	return helpView.View(m.currentHelp())
 }
 
 func renderMetricCards(cards []metricCard, width int) string {
@@ -549,7 +596,7 @@ func renderMetricCards(cards []metricCard, width int) string {
 		row := make([]string, 0, end-start)
 		for _, card := range cards[start:end] {
 			style := cardFrameStyle.Width(cardWidth)
-			if card.Color != "" {
+			if card.Color != nil {
 				style = style.BorderForeground(card.Color)
 			}
 			body := strings.Join([]string{
@@ -590,7 +637,10 @@ func latestSuffix(rows []barRow) string {
 
 func (m model) loadingRail() string {
 	phases := []string{"sessions", "messages", "parts", "tools", "vacuum"}
-	active := (m.spinnerFrame / 2) % len(phases)
+	active := 0
+	if !m.activityStarted.IsZero() {
+		active = int(time.Since(m.activityStarted)/(240*time.Millisecond)) % len(phases)
+	}
 	segments := make([]string, 0, len(phases))
 	for index, phase := range phases {
 		marker := "○"
@@ -639,24 +689,10 @@ func (m model) viewOverview() string {
 func (m model) viewSessions() string {
 	filtered := m.filtered()
 	rows := m.sessionRows(filtered.sessions, filtered.messages, filtered.steps)
-	visible := m.visibleRollups(rows)
-
-	tableRows := make([][]string, 0, len(visible))
-	for _, row := range visible {
-		tableRows = append(tableRows, []string{
-			row.session.Title,
-			row.session.ProjectLabel,
-			formatInt(row.messages),
-			formatMoney(row.cost),
-			formatTokens(row.tokens),
-			formatBytesSI(row.storageBytes),
-			formatDate(row.session.Created),
-		})
-	}
 
 	return strings.Join([]string{
 		renderSection("Sessions", fmt.Sprintf("sort: %s  rows: %s", sessionSortLabels[m.sessionSort], formatInt(int64(len(rows))))),
-		renderTable([]string{"Title", "Project", "Msgs", "Cost", "Tokens", "Storage", "Created"}, tableRows, []int{32, 18, 7, 10, 9, 10, 10}, m.cursor-m.offset, nil),
+		m.sessionsTable.View(),
 	}, "\n\n")
 }
 
@@ -825,25 +861,6 @@ func (m model) viewCleanup() string {
 	old := m.oldCandidates()
 	large := m.largeCandidates()
 	selected := m.selectedCandidates()
-	rows := m.cleanupRows()
-	visible := m.visibleRollups(rows)
-
-	tableRows := make([][]string, 0, len(visible))
-	selectedRows := make(map[int]bool)
-	for index, row := range visible {
-		if m.selected[row.session.ID] {
-			selectedRows[index] = true
-		}
-		tableRows = append(tableRows, []string{
-			row.session.Title,
-			row.session.ProjectLabel,
-			formatBytesSI(row.storageBytes),
-			formatInt(row.partCount),
-			formatMoney(row.cost),
-			formatInt(int64(ageDays(row.session.Created, m.data.LoadedAt))),
-			formatDate(row.session.Created),
-		})
-	}
 
 	return strings.Join([]string{
 		renderSection("Storage Cleanup", strings.Join([]string{
@@ -856,7 +873,7 @@ func (m model) viewCleanup() string {
 			mutedStyle.Render("Deletes cascade to messages/parts. Vacuum is required to shrink the DB file."),
 			mutedStyle.Render("Sort: " + cleanupSortLabels[m.cleanupSort]),
 		}, "\n")),
-		renderTable([]string{"Title", "Project", "Storage", "Parts", "Cost", "Age", "Created"}, tableRows, []int{31, 16, 10, 7, 10, 6, 10}, m.cursor-m.offset, selectedRows),
+		m.cleanupTable.View(),
 	}, "\n\n")
 }
 
@@ -1016,79 +1033,94 @@ func (m model) cleanupRows() []sessionRollup {
 	return rows
 }
 
-func (m model) visibleRollups(rows []sessionRollup) []sessionRollup {
-	if len(rows) == 0 {
-		return nil
+func (m *model) resizeComponents() {
+	if m.width <= 0 {
+		m.width = 100
 	}
-	start := minInt(m.offset, len(rows))
-	end := minInt(start+m.pageSize(), len(rows))
-	return rows[start:end]
+	if m.height <= 0 {
+		m.height = 30
+	}
+
+	m.help.SetWidth(m.width)
+	m.body.SetWidth(m.width)
+	m.body.SetHeight(m.bodyHeight())
+	m.sessionsTable.SetColumns(sessionTableColumns(m.width))
+	m.sessionsTable.SetWidth(m.width)
+	m.sessionsTable.SetHeight(m.tableHeight())
+	m.cleanupTable.SetColumns(cleanupTableColumns(m.width))
+	m.cleanupTable.SetWidth(m.width)
+	m.cleanupTable.SetHeight(m.tableHeight())
 }
 
-func (m *model) resetCursor() {
-	m.cursor = 0
-	m.offset = 0
+func (m model) bodyHeight() int {
+	return maxInt(6, m.height-8)
 }
 
-func (m *model) moveCursor(delta int) {
-	count := m.currentRowCount()
-	if count == 0 {
-		m.resetCursor()
-		return
-	}
-
-	m.cursor += delta
-	if m.cursor < 0 {
-		m.cursor = 0
-	}
-	if m.cursor >= count {
-		m.cursor = count - 1
-	}
-	m.ensureCursorVisible()
+func (m model) tableHeight() int {
+	return maxInt(6, m.bodyHeight()-5)
 }
 
-func (m *model) ensureCursorVisible() {
-	pageSize := m.pageSize()
-	if m.cursor < m.offset {
-		m.offset = m.cursor
-	}
-	if m.cursor >= m.offset+pageSize {
-		m.offset = m.cursor - pageSize + 1
-	}
-	if m.offset < 0 {
-		m.offset = 0
-	}
+func (m *model) resetNavigation() {
+	m.body.GotoTop()
+	m.sessionsTable.SetCursor(0)
+	m.cleanupTable.SetCursor(0)
 }
 
-func (m *model) clampCursor() {
-	count := m.currentRowCount()
-	if count == 0 {
-		m.resetCursor()
-		return
-	}
-	if m.cursor >= count {
-		m.cursor = count - 1
-	}
-	m.ensureCursorVisible()
-}
-
-func (m model) currentRowCount() int {
+func (m *model) refreshBodyViewport() {
 	if !m.ready {
-		return 0
+		return
 	}
-	switch m.tab {
-	case tabSessions:
-		filtered := m.filtered()
-		return len(m.sessionRows(filtered.sessions, filtered.messages, filtered.steps))
-	case tabCleanup:
-		return len(m.cleanupRows())
-	default:
-		return 0
-	}
+	m.body.SetWidth(m.width)
+	m.body.SetHeight(m.bodyHeight())
+	m.body.SetContent(m.currentBody())
 }
 
-func (m model) pageSize() int {
-	return maxInt(6, m.height-14)
+func (m *model) refreshTables() {
+	if !m.ready {
+		return
+	}
+	m.refreshSessionTable()
+	m.refreshCleanupTable()
+}
+
+func (m *model) refreshSessionTable() {
+	filtered := m.filtered()
+	rows := m.sessionRows(filtered.sessions, filtered.messages, filtered.steps)
+	tableRows := make([]table.Row, 0, len(rows))
+	for _, row := range rows {
+		tableRows = append(tableRows, table.Row{
+			row.session.Title,
+			row.session.ProjectLabel,
+			formatInt(row.messages),
+			formatMoney(row.cost),
+			formatTokens(row.tokens),
+			formatBytesSI(row.storageBytes),
+			formatDate(row.session.Created),
+		})
+	}
+	m.sessionsTable.SetRows(tableRows)
+}
+
+func (m *model) refreshCleanupTable() {
+	rows := m.cleanupRows()
+	tableRows := make([]table.Row, 0, len(rows))
+	for _, row := range rows {
+		selected := ""
+		if m.selected[row.session.ID] {
+			selected = "✓"
+		}
+		tableRows = append(tableRows, table.Row{
+			selected,
+			row.session.Title,
+			row.session.ProjectLabel,
+			formatBytesSI(row.storageBytes),
+			formatInt(row.partCount),
+			formatMoney(row.cost),
+			formatInt(int64(ageDays(row.session.Created, m.data.LoadedAt))),
+			formatDate(row.session.Created),
+		})
+	}
+	m.cleanupTable.SetRows(tableRows)
 }
 
 func (m *model) pruneSelection() {
