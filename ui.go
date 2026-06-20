@@ -1,0 +1,1041 @@
+package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+)
+
+const (
+	tabOverview = iota
+	tabSessions
+	tabCost
+	tabTokens
+	tabModels
+	tabStorage
+	tabTools
+	tabCleanup
+	tabVacuum
+)
+
+var tabs = []string{"Overview", "Sessions", "Cost", "Tokens", "Models", "Storage", "Tools", "Cleanup", "Vacuum"}
+
+var filters = []struct {
+	label string
+	days  int
+}{
+	{label: "all", days: 0},
+	{label: "7d", days: 7},
+	{label: "30d", days: 30},
+	{label: "90d", days: 90},
+	{label: "365d", days: 365},
+}
+
+var sessionSortLabels = []string{"cost", "storage", "messages", "recent"}
+var cleanupSortLabels = []string{"storage", "age", "cost", "parts"}
+
+var (
+	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
+	mutedStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	activeStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62")).Padding(0, 1)
+	inactiveStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Padding(0, 1)
+	warnStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	errorStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("203")).Bold(true)
+	successStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("82"))
+)
+
+type model struct {
+	dbPath string
+	data   Dataset
+
+	ready   bool
+	loading bool
+	busy    bool
+	err     error
+
+	width  int
+	height int
+	tab    int
+
+	filterIndex int
+	cursor      int
+	offset      int
+
+	sessionSort   int
+	cleanupSort   int
+	ageThreshold  int
+	sizeThreshold float64
+	selected      map[string]bool
+
+	confirm *pendingAction
+	status  string
+}
+
+type pendingAction struct {
+	kind   string
+	title  string
+	detail string
+	ids    []string
+	sizeMB float64
+}
+
+type dataLoadedMsg struct {
+	data Dataset
+	err  error
+}
+
+type actionDoneMsg struct {
+	summary string
+	err     error
+	reload  bool
+}
+
+type filteredData struct {
+	sessions []Session
+	messages []Message
+	steps    []StepFinish
+	tools    []ToolUsage
+}
+
+type sessionRollup struct {
+	session      Session
+	messages     int64
+	cost         float64
+	tokens       float64
+	storageBytes int64
+	partCount    int64
+}
+
+func newModel(dbPath string) model {
+	return model{
+		dbPath:        dbPath,
+		loading:       true,
+		width:         100,
+		height:        30,
+		ageThreshold:  90,
+		sizeThreshold: 100,
+		selected:      make(map[string]bool),
+		status:        "Loading OpenCode data...",
+	}
+}
+
+func (m model) Init() tea.Cmd {
+	return loadDatasetCmd(m.dbPath)
+}
+
+func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.clampCursor()
+		return m, nil
+	case dataLoadedMsg:
+		m.loading = false
+		if msg.err != nil {
+			m.err = msg.err
+			m.ready = false
+			m.status = "Load failed. Press r to retry."
+			return m, nil
+		}
+
+		m.err = nil
+		m.ready = true
+		m.data = msg.data
+		m.status = fmt.Sprintf("Loaded %s: %s sessions, %s messages, %s step finishes.", formatDateTime(msg.data.LoadedAt), formatInt(int64(len(msg.data.Sessions))), formatInt(int64(len(msg.data.Messages))), formatInt(int64(len(msg.data.Steps))))
+		m.pruneSelection()
+		m.clampCursor()
+		return m, nil
+	case actionDoneMsg:
+		m.busy = false
+		m.confirm = nil
+		if msg.err != nil {
+			m.status = "Error: " + msg.err.Error()
+			return m, nil
+		}
+		m.status = msg.summary
+		if msg.reload {
+			m.loading = true
+			return m, loadDatasetCmd(m.dbPath)
+		}
+		return m, nil
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+	}
+
+	return m, nil
+}
+
+func (m model) View() string {
+	if m.loading && !m.ready {
+		return titleStyle.Render("OpenCode Manager") + "\n\n" + m.status + "\n"
+	}
+
+	if m.err != nil && !m.ready {
+		return titleStyle.Render("OpenCode Manager") + "\n\n" + errorStyle.Render(m.err.Error()) + "\n\nPress r to retry or q to quit.\n"
+	}
+
+	var parts []string
+	parts = append(parts, m.header())
+
+	switch m.tab {
+	case tabOverview:
+		parts = append(parts, m.viewOverview())
+	case tabSessions:
+		parts = append(parts, m.viewSessions())
+	case tabCost:
+		parts = append(parts, m.viewCost())
+	case tabTokens:
+		parts = append(parts, m.viewTokens())
+	case tabModels:
+		parts = append(parts, m.viewModels())
+	case tabStorage:
+		parts = append(parts, m.viewStorage())
+	case tabTools:
+		parts = append(parts, m.viewTools())
+	case tabCleanup:
+		parts = append(parts, m.viewCleanup())
+	case tabVacuum:
+		parts = append(parts, m.viewVacuum())
+	}
+
+	if m.confirm != nil {
+		parts = append(parts, warnStyle.Render(m.confirm.title)+"\n"+m.confirm.detail+"\nType y to confirm, n or esc to cancel.")
+	}
+
+	parts = append(parts, m.footer())
+	return strings.Join(parts, "\n\n")
+}
+
+func loadDatasetCmd(dbPath string) tea.Cmd {
+	return func() tea.Msg {
+		data, err := LoadDataset(dbPath)
+		return dataLoadedMsg{data: data, err: err}
+	}
+}
+
+func deleteSessionsCmd(dbPath string, ids []string, sizeMB float64) tea.Cmd {
+	return func() tea.Msg {
+		result, err := DeleteSessions(dbPath, ids)
+		if err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{
+			summary: fmt.Sprintf("Deleted %s sessions (about %s). Run vacuum to reclaim disk space.", formatInt(result.Deleted), formatBytesSI(int64(sizeMB*1_000_000))),
+			reload:  true,
+		}
+	}
+}
+
+func vacuumCmd(dbPath, method string) tea.Cmd {
+	return func() tea.Msg {
+		var result VacuumResult
+		var err error
+		if method == "ramdisk" {
+			result, err = RamdiskVacuum(dbPath)
+		} else {
+			result, err = DirectVacuum(dbPath)
+		}
+		if err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{
+			summary: fmt.Sprintf("Vacuum complete (%s): %s -> %s, freed %s.", result.Method, formatBytesSI(result.OldSizeBytes), formatBytesSI(result.NewSizeBytes), formatBytesSI(result.FreedBytes)),
+			reload:  true,
+		}
+	}
+}
+
+func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	if m.confirm != nil {
+		return m.handleConfirmKey(key)
+	}
+
+	switch key {
+	case "ctrl+c", "q":
+		return m, tea.Quit
+	case "r":
+		m.loading = true
+		m.status = "Refreshing data..."
+		return m, loadDatasetCmd(m.dbPath)
+	case "tab", "right", "l":
+		m.tab = (m.tab + 1) % len(tabs)
+		m.resetCursor()
+	case "shift+tab", "left", "h":
+		m.tab = (m.tab - 1 + len(tabs)) % len(tabs)
+		m.resetCursor()
+	case "f":
+		m.filterIndex = (m.filterIndex + 1) % len(filters)
+		m.resetCursor()
+		m.status = "Filter: " + m.filterLabel()
+	case "s":
+		if m.tab == tabCleanup {
+			m.cleanupSort = (m.cleanupSort + 1) % len(cleanupSortLabels)
+			m.resetCursor()
+			m.status = "Cleanup sort: " + cleanupSortLabels[m.cleanupSort]
+		} else if m.tab == tabSessions {
+			m.sessionSort = (m.sessionSort + 1) % len(sessionSortLabels)
+			m.resetCursor()
+			m.status = "Session sort: " + sessionSortLabels[m.sessionSort]
+		}
+	case "down", "j":
+		m.moveCursor(1)
+	case "up", "k":
+		m.moveCursor(-1)
+	case "pgdown":
+		m.moveCursor(m.pageSize())
+	case "pgup":
+		m.moveCursor(-m.pageSize())
+	case "home":
+		m.cursor = 0
+		m.offset = 0
+	case "end":
+		m.cursor = maxInt(0, m.currentRowCount()-1)
+		m.ensureCursorVisible()
+	default:
+		if m.tab == tabCleanup {
+			return m.handleCleanupKey(key)
+		}
+		if m.tab == tabVacuum {
+			return m.handleVacuumKey(key)
+		}
+	}
+
+	return m, nil
+}
+
+func (m model) handleConfirmKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc", "n":
+		m.confirm = nil
+		m.status = "Cancelled."
+		return m, nil
+	case "y":
+		action := m.confirm
+		m.confirm = nil
+		m.busy = true
+		m.status = "Running " + action.kind + "..."
+		switch action.kind {
+		case "delete":
+			return m, deleteSessionsCmd(m.dbPath, action.ids, action.sizeMB)
+		case "vacuum-direct":
+			return m, vacuumCmd(m.dbPath, "direct")
+		case "vacuum-ramdisk":
+			return m, vacuumCmd(m.dbPath, "ramdisk")
+		}
+	}
+
+	return m, nil
+}
+
+func (m model) handleCleanupKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case " ":
+		rows := m.cleanupRows()
+		if m.cursor >= 0 && m.cursor < len(rows) {
+			id := rows[m.cursor].session.ID
+			if m.selected[id] {
+				delete(m.selected, id)
+			} else {
+				m.selected[id] = true
+			}
+		}
+	case "c":
+		m.selected = make(map[string]bool)
+		m.status = "Selection cleared."
+	case "a":
+		m.confirmDelete("archived sessions", m.archivedCandidates())
+	case "o":
+		m.confirmDelete(fmt.Sprintf("sessions older than %d days", m.ageThreshold), m.oldCandidates())
+	case "b":
+		m.confirmDelete(fmt.Sprintf("sessions larger than %.0f MB", m.sizeThreshold), m.largeCandidates())
+	case "x":
+		m.confirmDelete("selected sessions", m.selectedCandidates())
+	case "+", "=":
+		m.ageThreshold += 7
+		m.status = fmt.Sprintf("Age threshold: %d days", m.ageThreshold)
+	case "-", "_":
+		if m.ageThreshold > 7 {
+			m.ageThreshold -= 7
+		}
+		m.status = fmt.Sprintf("Age threshold: %d days", m.ageThreshold)
+	case ".", ">":
+		m.sizeThreshold += 25
+		m.status = fmt.Sprintf("Size threshold: %.0f MB", m.sizeThreshold)
+	case ",", "<":
+		if m.sizeThreshold > 25 {
+			m.sizeThreshold -= 25
+		}
+		m.status = fmt.Sprintf("Size threshold: %.0f MB", m.sizeThreshold)
+	}
+
+	return m, nil
+}
+
+func (m model) handleVacuumKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "v":
+		m.confirm = &pendingAction{
+			kind:   "vacuum-direct",
+			title:  "Confirm direct vacuum",
+			detail: fmt.Sprintf("This writes a compacted database next to the original, swaps it in, and removes the backup. Estimated live data: %s. Free disk: %s.", formatBytesSI(m.data.Vacuum.LiveBytes), formatBytesSI(m.data.Vacuum.FreeDiskBytes)),
+		}
+	case "m":
+		m.confirm = &pendingAction{
+			kind:   "vacuum-ramdisk",
+			title:  "Confirm RAM disk vacuum",
+			detail: fmt.Sprintf("This creates a temporary macOS RAM disk, vacuums into memory, then swaps the compacted DB into place. Estimated live data: %s.", formatBytesSI(m.data.Vacuum.LiveBytes)),
+		}
+	}
+
+	return m, nil
+}
+
+func (m *model) confirmDelete(label string, candidates []sessionRollup) {
+	if len(candidates) == 0 {
+		m.status = "No " + label + " to delete."
+		return
+	}
+
+	ids := make([]string, 0, len(candidates))
+	var bytes int64
+	for _, candidate := range candidates {
+		ids = append(ids, candidate.session.ID)
+		bytes += candidate.storageBytes
+	}
+
+	m.confirm = &pendingAction{
+		kind:   "delete",
+		title:  "Confirm delete " + label,
+		detail: fmt.Sprintf("This will permanently delete %s sessions and cascade to their messages and parts. Approximate part data: %s.", formatInt(int64(len(ids))), formatBytesSI(bytes)),
+		ids:    ids,
+		sizeMB: float64(bytes) / 1_000_000,
+	}
+}
+
+func (m model) header() string {
+	var tabViews []string
+	for index, tab := range tabs {
+		if index == m.tab {
+			tabViews = append(tabViews, activeStyle.Render(tab))
+		} else {
+			tabViews = append(tabViews, inactiveStyle.Render(tab))
+		}
+	}
+
+	lines := []string{
+		titleStyle.Render("OpenCode Manager") + mutedStyle.Render(" - Bubble Tea TUI"),
+		fmt.Sprintf("DB: %s | size: %s | filter: %s", m.dbPath, formatBytesSI(m.data.DBSizeBytes), m.filterLabel()),
+		strings.Join(tabViews, ""),
+	}
+	if m.busy {
+		lines = append(lines, warnStyle.Render(m.status))
+	} else if strings.HasPrefix(m.status, "Error:") {
+		lines = append(lines, errorStyle.Render(m.status))
+	} else {
+		lines = append(lines, mutedStyle.Render(m.status))
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+func (m model) footer() string {
+	keys := "tab/shift+tab switch | f filter | r refresh | q quit"
+	if m.tab == tabSessions {
+		keys += " | s sort | j/k move"
+	}
+	if m.tab == tabCleanup {
+		keys += " | s sort | space select | x delete selected | a archived | o old | b large | +/- age | ,/. size"
+	}
+	if m.tab == tabVacuum {
+		keys += " | v direct vacuum | m RAM disk vacuum"
+	}
+	return mutedStyle.Render(keys)
+}
+
+func (m model) viewOverview() string {
+	filtered := m.filtered()
+	totalCost, totalTokens := totals(filtered.steps)
+
+	storageBytes := int64(0)
+	for _, storage := range m.data.Storage {
+		storageBytes += storage.DataBytes
+	}
+
+	lines := []string{
+		"Overview",
+		fmt.Sprintf("  Sessions: %s   Messages: %s   Cost: %s   Tokens: %s", formatInt(int64(len(filtered.sessions))), formatInt(int64(len(filtered.messages))), formatMoney(totalCost), formatTokens(totalTokens)),
+		fmt.Sprintf("  Tool calls: %s   Part data: %s   Reclaimable: %s", formatInt(int64(len(filtered.tools))), formatBytesSI(storageBytes), formatBytesSI(m.data.Vacuum.DeadBytes)),
+		"",
+		"Sessions by day",
+		renderBars(dailySessionBars(filtered.sessions, 14), m.width),
+		"",
+		"Daily cost",
+		renderBars(dailyCostBars(filtered.steps, 14), m.width),
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+func (m model) viewSessions() string {
+	filtered := m.filtered()
+	rows := m.sessionRows(filtered.sessions, filtered.messages, filtered.steps)
+	visible := m.visibleRollups(rows)
+
+	tableRows := make([][]string, 0, len(visible))
+	for _, row := range visible {
+		tableRows = append(tableRows, []string{
+			row.session.Title,
+			row.session.ProjectLabel,
+			formatInt(row.messages),
+			formatMoney(row.cost),
+			formatTokens(row.tokens),
+			formatBytesSI(row.storageBytes),
+			formatDate(row.session.Created),
+		})
+	}
+
+	return strings.Join([]string{
+		fmt.Sprintf("Sessions (sort: %s)", sessionSortLabels[m.sessionSort]),
+		renderTable([]string{"Title", "Project", "Msgs", "Cost", "Tokens", "Storage", "Created"}, tableRows, []int{32, 18, 7, 10, 9, 10, 10}, m.cursor-m.offset, nil),
+	}, "\n")
+}
+
+func (m model) viewCost() string {
+	filtered := m.filtered()
+	totalCost, _ := totals(filtered.steps)
+	rows := m.sessionRows(filtered.sessions, filtered.messages, filtered.steps)
+	sort.Slice(rows, func(i, j int) bool { return rows[i].cost > rows[j].cost })
+
+	limit := minInt(15, len(rows))
+	barRows := make([]barRow, 0, limit)
+	for _, row := range rows[:limit] {
+		barRows = append(barRows, barRow{Label: row.session.Title, Value: row.cost, Suffix: formatMoney(row.cost)})
+	}
+
+	return strings.Join([]string{
+		"Cost Analysis",
+		fmt.Sprintf("  Total cost: %s   Step finishes: %s", formatMoney(totalCost), formatInt(int64(len(filtered.steps)))),
+		"",
+		"Daily cost",
+		renderBars(dailyCostBars(filtered.steps, 20), m.width),
+		"",
+		"Top sessions by cost",
+		renderBars(barRows, m.width),
+	}, "\n")
+}
+
+func (m model) viewTokens() string {
+	filtered := m.filtered()
+	var input, output, reasoning, total, cacheRead, cacheWrite float64
+	for _, step := range filtered.steps {
+		input += step.TokensIn
+		output += step.TokensOut
+		reasoning += step.TokensReasoning
+		total += step.TokensTotal
+		cacheRead += step.CacheRead
+		cacheWrite += step.CacheWrite
+	}
+
+	hitRate := 0.0
+	if input+cacheRead > 0 {
+		hitRate = cacheRead / (input + cacheRead) * 100
+	}
+
+	return strings.Join([]string{
+		"Token Usage",
+		fmt.Sprintf("  Input: %s   Output: %s   Reasoning: %s   Total: %s", formatTokens(input), formatTokens(output), formatTokens(reasoning), formatTokens(total)),
+		fmt.Sprintf("  Cache read: %s   Cache write: %s   Cache hit rate: %.1f%%", formatTokens(cacheRead), formatTokens(cacheWrite), hitRate),
+		"",
+		"Daily token volume",
+		renderBars(dailyTokenBars(filtered.steps, 20), m.width),
+	}, "\n")
+}
+
+func (m model) viewModels() string {
+	filtered := m.filtered()
+	providers := make(map[string]int)
+	models := make(map[string]int)
+	agents := make(map[string]int)
+	for _, message := range filtered.messages {
+		if message.Model == "" {
+			continue
+		}
+		providers[message.Provider]++
+		models[message.Model]++
+		agents[message.Agent]++
+	}
+
+	return strings.Join([]string{
+		"Models and Providers",
+		"Providers",
+		renderCountBars(topCounts(providers, 10), m.width),
+		"",
+		"Models",
+		renderCountBars(topCounts(models, 15), m.width),
+		"",
+		"Agents",
+		renderCountBars(topCounts(agents, 10), m.width),
+	}, "\n")
+}
+
+func (m model) viewStorage() string {
+	rows := m.sessionRows(m.data.Sessions, m.data.Messages, m.data.Steps)
+	sort.Slice(rows, func(i, j int) bool { return rows[i].storageBytes > rows[j].storageBytes })
+
+	var total int64
+	projectStorage := make(map[string]int64)
+	for _, row := range rows {
+		total += row.storageBytes
+		projectStorage[row.session.ProjectLabel] += row.storageBytes
+	}
+
+	limit := minInt(15, len(rows))
+	topStorage := make([]barRow, 0, limit)
+	for _, row := range rows[:limit] {
+		topStorage = append(topStorage, barRow{Label: row.session.Title, Value: float64(row.storageBytes), Suffix: formatBytesSI(row.storageBytes)})
+	}
+
+	projectRows := make([]barRow, 0, len(projectStorage))
+	for project, bytes := range projectStorage {
+		projectRows = append(projectRows, barRow{Label: project, Value: float64(bytes), Suffix: formatBytesSI(bytes)})
+	}
+	sort.Slice(projectRows, func(i, j int) bool { return projectRows[i].Value > projectRows[j].Value })
+	if len(projectRows) > 15 {
+		projectRows = projectRows[:15]
+	}
+
+	avg := int64(0)
+	if len(rows) > 0 {
+		avg = total / int64(len(rows))
+	}
+
+	return strings.Join([]string{
+		"Storage Analysis",
+		fmt.Sprintf("  Total part data: %s   Average per session: %s   DB file: %s", formatBytesSI(total), formatBytesSI(avg), formatBytesSI(m.data.DBSizeBytes)),
+		"",
+		"Top sessions by storage",
+		renderBars(topStorage, m.width),
+		"",
+		"Storage by project",
+		renderBars(projectRows, m.width),
+	}, "\n")
+}
+
+func (m model) viewTools() string {
+	filtered := m.filtered()
+	counts := make(map[string]int)
+	for _, tool := range filtered.tools {
+		counts[tool.ToolName]++
+	}
+
+	return strings.Join([]string{
+		"Tool Usage",
+		fmt.Sprintf("  Tool calls: %s", formatInt(int64(len(filtered.tools)))),
+		"",
+		"Most used tools",
+		renderCountBars(topCounts(counts, 20), m.width),
+		"",
+		"Tool calls by day",
+		renderBars(dailyToolBars(filtered.tools, 20), m.width),
+	}, "\n")
+}
+
+func (m model) viewCleanup() string {
+	archived := m.archivedCandidates()
+	old := m.oldCandidates()
+	large := m.largeCandidates()
+	selected := m.selectedCandidates()
+	rows := m.cleanupRows()
+	visible := m.visibleRollups(rows)
+
+	tableRows := make([][]string, 0, len(visible))
+	selectedRows := make(map[int]bool)
+	for index, row := range visible {
+		if m.selected[row.session.ID] {
+			selectedRows[index] = true
+		}
+		tableRows = append(tableRows, []string{
+			row.session.Title,
+			row.session.ProjectLabel,
+			formatBytesSI(row.storageBytes),
+			formatInt(row.partCount),
+			formatMoney(row.cost),
+			formatInt(int64(ageDays(row.session.Created, m.data.LoadedAt))),
+			formatDate(row.session.Created),
+		})
+	}
+
+	return strings.Join([]string{
+		"Storage Cleanup",
+		"Deletes remove sessions and cascade to messages/parts. Vacuum is required to shrink the DB file.",
+		fmt.Sprintf("  Archived: %s (%s)   Older than %dd: %s (%s)   Larger than %.0f MB: %s (%s)   Selected: %s (%s)", formatInt(int64(len(archived))), formatBytesSI(totalStorage(archived)), m.ageThreshold, formatInt(int64(len(old))), formatBytesSI(totalStorage(old)), m.sizeThreshold, formatInt(int64(len(large))), formatBytesSI(totalStorage(large)), formatInt(int64(len(selected))), formatBytesSI(totalStorage(selected))),
+		fmt.Sprintf("  Sort: %s", cleanupSortLabels[m.cleanupSort]),
+		"",
+		renderTable([]string{"Title", "Project", "Storage", "Parts", "Cost", "Age", "Created"}, tableRows, []int{31, 16, 10, 7, 10, 6, 10}, m.cursor-m.offset, selectedRows),
+	}, "\n")
+}
+
+func (m model) viewVacuum() string {
+	stats := m.data.Vacuum
+	deadPercent := 0.0
+	if stats.DBSizeBytes > 0 {
+		deadPercent = float64(stats.DeadBytes) / float64(stats.DBSizeBytes) * 100
+	}
+
+	directStatus := successStyle.Render("direct vacuum has enough free disk")
+	if !stats.CanDirect {
+		directStatus = warnStyle.Render("direct vacuum does not have enough free disk; use RAM disk on macOS")
+	}
+
+	return strings.Join([]string{
+		"Vacuum",
+		"After deletes, SQLite keeps freed pages on the freelist. Vacuum rewrites live pages into a compact database.",
+		fmt.Sprintf("  DB file: %s   Live data: %s   Dead space: %s (%.1f%%)   Free disk: %s", formatBytesSI(stats.DBSizeBytes), formatBytesSI(stats.LiveBytes), formatBytesSI(stats.DeadBytes), deadPercent, formatBytesSI(stats.FreeDiskBytes)),
+		fmt.Sprintf("  Page size: %s   Pages: %s   Freelist pages: %s   Auto vacuum: %s", formatBytesSI(stats.PageSize), formatInt(stats.PageCount), formatInt(stats.FreelistCount), formatInt(stats.AutoVacuum)),
+		"",
+		directStatus,
+		"",
+		"Actions",
+		"  v  Direct vacuum: write compacted DB next to the original, swap it in, remove backup.",
+		"  m  RAM disk vacuum: macOS-only, write compacted DB to memory, then swap it in.",
+		"",
+		"Safety: swaps use an on-disk .bak file and restore if copying the compacted database fails.",
+	}, "\n")
+}
+
+func (m model) filtered() filteredData {
+	start, end := m.currentRange()
+	data := filteredData{}
+	for _, session := range m.data.Sessions {
+		if inRange(session.Created, start, end) {
+			data.sessions = append(data.sessions, session)
+		}
+	}
+	for _, message := range m.data.Messages {
+		if inRange(message.Created, start, end) {
+			data.messages = append(data.messages, message)
+		}
+	}
+	for _, step := range m.data.Steps {
+		if inRange(step.Created, start, end) {
+			data.steps = append(data.steps, step)
+		}
+	}
+	for _, tool := range m.data.Tools {
+		if inRange(tool.Created, start, end) {
+			data.tools = append(data.tools, tool)
+		}
+	}
+	return data
+}
+
+func (m model) currentRange() (time.Time, time.Time) {
+	if !m.ready {
+		now := time.Now()
+		return dayStart(now), dayEnd(now)
+	}
+
+	end := dayEnd(m.data.MaxDate)
+	filter := filters[m.filterIndex]
+	if filter.days == 0 {
+		return dayStart(m.data.MinDate), end
+	}
+
+	return dayStart(end.AddDate(0, 0, -filter.days+1)), end
+}
+
+func (m model) filterLabel() string {
+	start, end := m.currentRange()
+	return fmt.Sprintf("%s (%s to %s)", filters[m.filterIndex].label, formatDate(start), formatDate(end))
+}
+
+func inRange(value, start, end time.Time) bool {
+	return !value.Before(start) && !value.After(end)
+}
+
+func (m model) sessionRows(sessions []Session, messages []Message, steps []StepFinish) []sessionRollup {
+	rowsByID := make(map[string]*sessionRollup, len(sessions))
+	rows := make([]sessionRollup, 0, len(sessions))
+	for _, session := range sessions {
+		storage := m.data.Storage[session.ID]
+		rows = append(rows, sessionRollup{session: session, storageBytes: storage.DataBytes, partCount: storage.PartCount})
+		rowsByID[session.ID] = &rows[len(rows)-1]
+	}
+
+	for _, message := range messages {
+		if row := rowsByID[message.SessionID]; row != nil {
+			row.messages++
+		}
+	}
+	for _, step := range steps {
+		if row := rowsByID[step.SessionID]; row != nil {
+			row.cost += step.Cost
+			row.tokens += step.TokensTotal
+		}
+	}
+
+	m.sortSessionRows(rows)
+	return rows
+}
+
+func (m model) sortSessionRows(rows []sessionRollup) {
+	sort.Slice(rows, func(i, j int) bool {
+		switch m.sessionSort {
+		case 0:
+			if rows[i].cost == rows[j].cost {
+				return rows[i].session.Created.After(rows[j].session.Created)
+			}
+			return rows[i].cost > rows[j].cost
+		case 1:
+			if rows[i].storageBytes == rows[j].storageBytes {
+				return rows[i].session.Created.After(rows[j].session.Created)
+			}
+			return rows[i].storageBytes > rows[j].storageBytes
+		case 2:
+			if rows[i].messages == rows[j].messages {
+				return rows[i].session.Created.After(rows[j].session.Created)
+			}
+			return rows[i].messages > rows[j].messages
+		default:
+			return rows[i].session.Created.After(rows[j].session.Created)
+		}
+	})
+}
+
+func (m model) cleanupRows() []sessionRollup {
+	rows := m.sessionRows(m.data.Sessions, m.data.Messages, m.data.Steps)
+	sort.Slice(rows, func(i, j int) bool {
+		switch m.cleanupSort {
+		case 0:
+			return rows[i].storageBytes > rows[j].storageBytes
+		case 1:
+			return rows[i].session.Created.Before(rows[j].session.Created)
+		case 2:
+			return rows[i].cost > rows[j].cost
+		default:
+			return rows[i].partCount > rows[j].partCount
+		}
+	})
+
+	if len(rows) > 100 {
+		rows = rows[:100]
+	}
+	return rows
+}
+
+func (m model) visibleRollups(rows []sessionRollup) []sessionRollup {
+	if len(rows) == 0 {
+		return nil
+	}
+	start := minInt(m.offset, len(rows))
+	end := minInt(start+m.pageSize(), len(rows))
+	return rows[start:end]
+}
+
+func (m *model) resetCursor() {
+	m.cursor = 0
+	m.offset = 0
+}
+
+func (m *model) moveCursor(delta int) {
+	count := m.currentRowCount()
+	if count == 0 {
+		m.resetCursor()
+		return
+	}
+
+	m.cursor += delta
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	if m.cursor >= count {
+		m.cursor = count - 1
+	}
+	m.ensureCursorVisible()
+}
+
+func (m *model) ensureCursorVisible() {
+	pageSize := m.pageSize()
+	if m.cursor < m.offset {
+		m.offset = m.cursor
+	}
+	if m.cursor >= m.offset+pageSize {
+		m.offset = m.cursor - pageSize + 1
+	}
+	if m.offset < 0 {
+		m.offset = 0
+	}
+}
+
+func (m *model) clampCursor() {
+	count := m.currentRowCount()
+	if count == 0 {
+		m.resetCursor()
+		return
+	}
+	if m.cursor >= count {
+		m.cursor = count - 1
+	}
+	m.ensureCursorVisible()
+}
+
+func (m model) currentRowCount() int {
+	if !m.ready {
+		return 0
+	}
+	switch m.tab {
+	case tabSessions:
+		filtered := m.filtered()
+		return len(m.sessionRows(filtered.sessions, filtered.messages, filtered.steps))
+	case tabCleanup:
+		return len(m.cleanupRows())
+	default:
+		return 0
+	}
+}
+
+func (m model) pageSize() int {
+	return maxInt(6, m.height-14)
+}
+
+func (m *model) pruneSelection() {
+	live := make(map[string]bool, len(m.data.Sessions))
+	for _, session := range m.data.Sessions {
+		live[session.ID] = true
+	}
+	for id := range m.selected {
+		if !live[id] {
+			delete(m.selected, id)
+		}
+	}
+}
+
+func (m model) archivedCandidates() []sessionRollup {
+	return filterRollups(m.sessionRows(m.data.Sessions, m.data.Messages, m.data.Steps), func(row sessionRollup) bool {
+		return row.session.Archived
+	})
+}
+
+func (m model) oldCandidates() []sessionRollup {
+	return filterRollups(m.sessionRows(m.data.Sessions, m.data.Messages, m.data.Steps), func(row sessionRollup) bool {
+		return ageDays(row.session.Created, m.data.LoadedAt) > m.ageThreshold
+	})
+}
+
+func (m model) largeCandidates() []sessionRollup {
+	thresholdBytes := int64(m.sizeThreshold * 1_000_000)
+	return filterRollups(m.sessionRows(m.data.Sessions, m.data.Messages, m.data.Steps), func(row sessionRollup) bool {
+		return row.storageBytes > thresholdBytes
+	})
+}
+
+func (m model) selectedCandidates() []sessionRollup {
+	return filterRollups(m.sessionRows(m.data.Sessions, m.data.Messages, m.data.Steps), func(row sessionRollup) bool {
+		return m.selected[row.session.ID]
+	})
+}
+
+func filterRollups(rows []sessionRollup, keep func(sessionRollup) bool) []sessionRollup {
+	filtered := make([]sessionRollup, 0)
+	for _, row := range rows {
+		if keep(row) {
+			filtered = append(filtered, row)
+		}
+	}
+	return filtered
+}
+
+func totals(steps []StepFinish) (float64, float64) {
+	var cost, tokens float64
+	for _, step := range steps {
+		cost += step.Cost
+		tokens += step.TokensTotal
+	}
+	return cost, tokens
+}
+
+func dailySessionBars(sessions []Session, limit int) []barRow {
+	counts := make(map[string]int)
+	for _, session := range sessions {
+		counts[formatDate(session.Created)]++
+	}
+	return dailyCountBars(counts, limit)
+}
+
+func dailyCostBars(steps []StepFinish, limit int) []barRow {
+	counts := make(map[string]float64)
+	for _, step := range steps {
+		counts[formatDate(step.Created)] += step.Cost
+	}
+	return dailyFloatBars(counts, limit, formatMoney)
+}
+
+func dailyTokenBars(steps []StepFinish, limit int) []barRow {
+	counts := make(map[string]float64)
+	for _, step := range steps {
+		counts[formatDate(step.Created)] += step.TokensTotal
+	}
+	return dailyFloatBars(counts, limit, formatTokens)
+}
+
+func dailyToolBars(tools []ToolUsage, limit int) []barRow {
+	counts := make(map[string]int)
+	for _, tool := range tools {
+		counts[formatDate(tool.Created)]++
+	}
+	return dailyCountBars(counts, limit)
+}
+
+func dailyCountBars(counts map[string]int, limit int) []barRow {
+	values := make(map[string]float64, len(counts))
+	for date, count := range counts {
+		values[date] = float64(count)
+	}
+	return dailyFloatBars(values, limit, func(value float64) string { return formatInt(int64(value)) })
+}
+
+func dailyFloatBars(values map[string]float64, limit int, suffix func(float64) string) []barRow {
+	dates := make([]string, 0, len(values))
+	for date := range values {
+		dates = append(dates, date)
+	}
+	sort.Strings(dates)
+	if len(dates) > limit {
+		dates = dates[len(dates)-limit:]
+	}
+
+	rows := make([]barRow, 0, len(dates))
+	for _, date := range dates {
+		rows = append(rows, barRow{Label: date, Value: values[date], Suffix: suffix(values[date])})
+	}
+	return rows
+}
+
+func renderCountBars(rows []countRow, width int) string {
+	barRows := make([]barRow, 0, len(rows))
+	for _, row := range rows {
+		barRows = append(barRows, barRow{Label: row.Label, Value: float64(row.Count), Suffix: formatInt(int64(row.Count))})
+	}
+	return renderBars(barRows, width)
+}
+
+func totalStorage(rows []sessionRollup) int64 {
+	var total int64
+	for _, row := range rows {
+		total += row.storageBytes
+	}
+	return total
+}
+
+func ageDays(created, now time.Time) int {
+	if now.Before(created) {
+		return 0
+	}
+	return int(now.Sub(created).Hours() / 24)
+}

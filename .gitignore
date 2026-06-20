@@ -1,0 +1,14 @@
+# Local OpenCode state
+.opencode/
+
+# Go build output
+bin/
+coverage.out
+*.test
+opencode-manager
+
+# Python legacy/cache files
+__pycache__/
+*.py[oc]
+.ruff_cache/
+.venv/
