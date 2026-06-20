@@ -20,6 +20,8 @@ type countRow struct {
 	Count int
 }
 
+var sparklineRunes = []rune("▁▂▃▄▅▆▇█")
+
 func formatInt(value int64) string {
 	negative := value < 0
 	if negative {
@@ -138,19 +140,19 @@ func renderTable(headers []string, rows [][]string, widths []int, cursor int, se
 		if index > 0 {
 			builder.WriteString("  ")
 		}
-		builder.WriteString(strings.Repeat("-", width))
+		builder.WriteString(strings.Repeat("─", width))
 	}
 	builder.WriteByte('\n')
 
 	for rowIndex, row := range rows {
 		marker := "  "
 		if rowIndex == cursor {
-			marker = "> "
+			marker = "▶ "
 		}
 		if selected[rowIndex] {
-			marker = "* "
+			marker = "✓ "
 			if rowIndex == cursor {
-				marker = ">*"
+				marker = "● "
 			}
 		}
 
@@ -184,7 +186,7 @@ func renderBars(rows []barRow, width int) string {
 		maxValue = 1
 	}
 
-	barWidth := width - maxLabel - 16
+	barWidth := width - maxLabel - 18
 	if barWidth < 8 {
 		barWidth = 8
 	}
@@ -202,14 +204,83 @@ func renderBars(rows []barRow, width int) string {
 		builder.WriteString("  ")
 		builder.WriteString(padRight(row.Label, maxLabel))
 		builder.WriteString("  ")
-		builder.WriteString(strings.Repeat("#", filled))
-		builder.WriteString(strings.Repeat(".", barWidth-filled))
+		builder.WriteString(strings.Repeat("█", filled))
+		builder.WriteString(strings.Repeat("░", barWidth-filled))
 		builder.WriteString("  ")
 		builder.WriteString(row.Suffix)
 		builder.WriteByte('\n')
 	}
 
 	return strings.TrimRight(builder.String(), "\n")
+}
+
+func renderSparkline(rows []barRow, width int) string {
+	if len(rows) == 0 {
+		return "no data"
+	}
+	if width <= 0 {
+		width = len(rows)
+	}
+	if len(rows) > width {
+		rows = rows[len(rows)-width:]
+	}
+
+	minValue := rows[0].Value
+	maxValue := rows[0].Value
+	for _, row := range rows[1:] {
+		minValue = math.Min(minValue, row.Value)
+		maxValue = math.Max(maxValue, row.Value)
+	}
+	if maxValue <= 0 {
+		return strings.Repeat(string(sparklineRunes[0]), len(rows))
+	}
+
+	span := maxValue - minValue
+	var builder strings.Builder
+	for _, row := range rows {
+		level := len(sparklineRunes) - 1
+		if span > 0 {
+			level = int(math.Round((row.Value - minValue) / span * float64(len(sparklineRunes)-1)))
+		}
+		if level < 0 {
+			level = 0
+		}
+		if level >= len(sparklineRunes) {
+			level = len(sparklineRunes) - 1
+		}
+		builder.WriteRune(sparklineRunes[level])
+	}
+	return builder.String()
+}
+
+func renderGauge(label string, value, maxValue float64, width int) string {
+	if maxValue <= 0 {
+		maxValue = 1
+	}
+
+	percent := value / maxValue
+	if percent < 0 {
+		percent = 0
+	}
+	if percent > 1 {
+		percent = 1
+	}
+
+	labelWidth := minInt(maxInt(len([]rune(label)), 10), 18)
+	barWidth := width - labelWidth - 12
+	if barWidth < 8 {
+		barWidth = 8
+	}
+
+	filled := int(math.Round(percent * float64(barWidth)))
+	if value > 0 && filled == 0 {
+		filled = 1
+	}
+	if filled > barWidth {
+		filled = barWidth
+	}
+
+	return fmt.Sprintf("  %s  %s%s  %5.1f%%", padRight(label, labelWidth), strings.Repeat("█", filled), strings.Repeat("░", barWidth-filled), percent*100)
 }
 
 func topCounts(counts map[string]int, limit int) []countRow {

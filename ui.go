@@ -26,7 +26,7 @@ const activityTickInterval = 120 * time.Millisecond
 
 var tabs = []string{"Overview", "Sessions", "Cost", "Tokens", "Models", "Storage", "Tools", "Cleanup", "Vacuum"}
 
-var spinnerFrames = []string{"|", "/", "-", "\\"}
+var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 var filters = []struct {
 	label string
@@ -43,13 +43,20 @@ var sessionSortLabels = []string{"cost", "storage", "messages", "recent"}
 var cleanupSortLabels = []string{"storage", "age", "cost", "parts"}
 
 var (
-	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
-	mutedStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	activeStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62")).Padding(0, 1)
-	inactiveStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Padding(0, 1)
-	warnStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-	errorStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("203")).Bold(true)
-	successStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("82"))
+	titleStyle        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
+	mutedStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	activeStyle       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("62")).Padding(0, 1)
+	inactiveStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Padding(0, 1)
+	warnStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	errorStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("203")).Bold(true)
+	successStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("82"))
+	accentStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("86"))
+	sectionTitleStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("236")).Padding(0, 1)
+	cardFrameStyle    = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("62")).Padding(0, 1)
+	cardLabelStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	cardValueStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230"))
+	cardDetailStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	sparkStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("86"))
 )
 
 type model struct {
@@ -117,6 +124,13 @@ type sessionRollup struct {
 	tokens       float64
 	storageBytes int64
 	partCount    int64
+}
+
+type metricCard struct {
+	Label  string
+	Value  string
+	Detail string
+	Color  lipgloss.Color
 }
 
 func newModel(dbPath string) model {
@@ -192,9 +206,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m model) View() string {
 	if m.loading && !m.ready {
 		lines := []string{
-			titleStyle.Render("OpenCode Manager"),
+			accentStyle.Render("◆ ") + titleStyle.Render("OpenCode Manager"),
 			"",
-			fmt.Sprintf("%s %s", m.activityIndicator(), m.status),
+			fmt.Sprintf("%s %s", accentStyle.Render(m.activityIndicator()), cardValueStyle.Render(m.status)),
+			m.loadingRail(),
 			mutedStyle.Render("DB: " + m.dbPath),
 			mutedStyle.Render("Elapsed: " + m.activityElapsed()),
 			mutedStyle.Render("Large OpenCode databases can take a moment."),
@@ -468,9 +483,9 @@ func (m model) header() string {
 	}
 
 	lines := []string{
-		titleStyle.Render("OpenCode Manager") + mutedStyle.Render(" - Bubble Tea TUI"),
+		accentStyle.Render("◆ ") + titleStyle.Render("OpenCode Manager") + mutedStyle.Render("  Bubble Tea TUI"),
 		fmt.Sprintf("DB: %s | size: %s | filter: %s", m.dbPath, formatBytesSI(m.data.DBSizeBytes), m.filterLabel()),
-		strings.Join(tabViews, ""),
+		strings.Join(tabViews, " "),
 	}
 	status := m.status
 	if m.loading || m.busy {
@@ -512,28 +527,113 @@ func (m model) footer() string {
 	return mutedStyle.Render(keys)
 }
 
+func renderMetricCards(cards []metricCard, width int) string {
+	if len(cards) == 0 {
+		return ""
+	}
+
+	cardWidth := 22
+	if width >= 120 {
+		cardWidth = 26
+	} else if width < 80 {
+		cardWidth = 20
+	}
+	perRow := maxInt(1, minInt(4, width/(cardWidth+2)))
+	if perRow > len(cards) {
+		perRow = len(cards)
+	}
+
+	rows := make([]string, 0, (len(cards)+perRow-1)/perRow)
+	for start := 0; start < len(cards); start += perRow {
+		end := minInt(start+perRow, len(cards))
+		row := make([]string, 0, end-start)
+		for _, card := range cards[start:end] {
+			style := cardFrameStyle.Width(cardWidth)
+			if card.Color != "" {
+				style = style.BorderForeground(card.Color)
+			}
+			body := strings.Join([]string{
+				cardLabelStyle.Render(strings.ToUpper(card.Label)),
+				cardValueStyle.Render(truncate(card.Value, cardWidth-2)),
+				cardDetailStyle.Render(truncate(card.Detail, cardWidth-2)),
+			}, "\n")
+			row = append(row, style.Render(body))
+		}
+		rows = append(rows, lipgloss.JoinHorizontal(lipgloss.Top, row...))
+	}
+
+	return lipgloss.JoinVertical(lipgloss.Left, rows...)
+}
+
+func renderSection(title, body string) string {
+	if strings.TrimSpace(body) == "" {
+		body = mutedStyle.Render("no data")
+	}
+	return sectionTitleStyle.Render(title) + "\n" + body
+}
+
+func renderSparkRow(label string, rows []barRow, width int) string {
+	sparkWidth := minInt(42, maxInt(8, width-len([]rune(label))-18))
+	suffix := ""
+	if len(rows) > 0 {
+		suffix = rows[len(rows)-1].Suffix
+	}
+	return fmt.Sprintf("  %s  %s  %s", padRight(label, 14), sparkStyle.Render(renderSparkline(rows, sparkWidth)), mutedStyle.Render(suffix))
+}
+
+func latestSuffix(rows []barRow) string {
+	if len(rows) == 0 {
+		return "0"
+	}
+	return rows[len(rows)-1].Suffix
+}
+
+func (m model) loadingRail() string {
+	phases := []string{"sessions", "messages", "parts", "tools", "vacuum"}
+	active := (m.spinnerFrame / 2) % len(phases)
+	segments := make([]string, 0, len(phases))
+	for index, phase := range phases {
+		marker := "○"
+		style := mutedStyle
+		if index == active {
+			marker = "●"
+			style = accentStyle.Bold(true)
+		}
+		segments = append(segments, style.Render(marker+" "+phase))
+	}
+	return strings.Join(segments, mutedStyle.Render(" ─ "))
+}
+
 func (m model) viewOverview() string {
 	filtered := m.filtered()
 	totalCost, totalTokens := totals(filtered.steps)
 
 	storageBytes := int64(0)
-	for _, storage := range m.data.Storage {
-		storageBytes += storage.DataBytes
+	for _, session := range filtered.sessions {
+		storageBytes += m.data.Storage[session.ID].DataBytes
 	}
+	sessionBars := dailySessionBars(filtered.sessions, 14)
+	costBars := dailyCostBars(filtered.steps, 14)
 
 	lines := []string{
-		"Overview",
-		fmt.Sprintf("  Sessions: %s   Messages: %s   Cost: %s   Tokens: %s", formatInt(int64(len(filtered.sessions))), formatInt(int64(len(filtered.messages))), formatMoney(totalCost), formatTokens(totalTokens)),
-		fmt.Sprintf("  Tool calls: %s   Part data: %s   Reclaimable: %s", formatInt(int64(len(filtered.tools))), formatBytesSI(storageBytes), formatBytesSI(m.data.Vacuum.DeadBytes)),
-		"",
-		"Sessions by day",
-		renderBars(dailySessionBars(filtered.sessions, 14), m.width),
-		"",
-		"Daily cost",
-		renderBars(dailyCostBars(filtered.steps, 14), m.width),
+		renderSection("Overview", renderMetricCards([]metricCard{
+			{Label: "sessions", Value: formatInt(int64(len(filtered.sessions))), Detail: "active range", Color: lipgloss.Color("86")},
+			{Label: "messages", Value: formatInt(int64(len(filtered.messages))), Detail: "conversation rows", Color: lipgloss.Color("75")},
+			{Label: "cost", Value: formatMoney(totalCost), Detail: "step finishes", Color: lipgloss.Color("214")},
+			{Label: "tokens", Value: formatTokens(totalTokens), Detail: "total volume", Color: lipgloss.Color("141")},
+			{Label: "tool calls", Value: formatInt(int64(len(filtered.tools))), Detail: "tool parts", Color: lipgloss.Color("111")},
+			{Label: "part data", Value: formatBytesSI(storageBytes), Detail: "filtered sessions", Color: lipgloss.Color("120")},
+			{Label: "reclaimable", Value: formatBytesSI(m.data.Vacuum.DeadBytes), Detail: "freelist pages", Color: lipgloss.Color("203")},
+		}, m.width)),
+		renderSection("Activity Pulse", strings.Join([]string{
+			renderSparkRow("sessions/day", sessionBars, m.width),
+			renderSparkRow("cost/day", costBars, m.width),
+		}, "\n")),
+		renderSection("Sessions By Day", renderBars(sessionBars, m.width)),
+		renderSection("Daily Cost", renderBars(costBars, m.width)),
 	}
 
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n\n")
 }
 
 func (m model) viewSessions() string {
@@ -555,9 +655,9 @@ func (m model) viewSessions() string {
 	}
 
 	return strings.Join([]string{
-		fmt.Sprintf("Sessions (sort: %s)", sessionSortLabels[m.sessionSort]),
+		renderSection("Sessions", fmt.Sprintf("sort: %s  rows: %s", sessionSortLabels[m.sessionSort], formatInt(int64(len(rows))))),
 		renderTable([]string{"Title", "Project", "Msgs", "Cost", "Tokens", "Storage", "Created"}, tableRows, []int{32, 18, 7, 10, 9, 10, 10}, m.cursor-m.offset, nil),
-	}, "\n")
+	}, "\n\n")
 }
 
 func (m model) viewCost() string {
@@ -565,23 +665,29 @@ func (m model) viewCost() string {
 	totalCost, _ := totals(filtered.steps)
 	rows := m.sessionRows(filtered.sessions, filtered.messages, filtered.steps)
 	sort.Slice(rows, func(i, j int) bool { return rows[i].cost > rows[j].cost })
+	avgStepCost := 0.0
+	if len(filtered.steps) > 0 {
+		avgStepCost = totalCost / float64(len(filtered.steps))
+	}
 
 	limit := minInt(15, len(rows))
 	barRows := make([]barRow, 0, limit)
 	for _, row := range rows[:limit] {
 		barRows = append(barRows, barRow{Label: row.session.Title, Value: row.cost, Suffix: formatMoney(row.cost)})
 	}
+	daily := dailyCostBars(filtered.steps, 20)
 
 	return strings.Join([]string{
-		"Cost Analysis",
-		fmt.Sprintf("  Total cost: %s   Step finishes: %s", formatMoney(totalCost), formatInt(int64(len(filtered.steps)))),
-		"",
-		"Daily cost",
-		renderBars(dailyCostBars(filtered.steps, 20), m.width),
-		"",
-		"Top sessions by cost",
-		renderBars(barRows, m.width),
-	}, "\n")
+		renderSection("Cost Analysis", renderMetricCards([]metricCard{
+			{Label: "total", Value: formatMoney(totalCost), Detail: "range spend", Color: lipgloss.Color("214")},
+			{Label: "step finishes", Value: formatInt(int64(len(filtered.steps))), Detail: "completed steps", Color: lipgloss.Color("86")},
+			{Label: "avg step", Value: formatMoney(avgStepCost), Detail: "cost per step", Color: lipgloss.Color("141")},
+			{Label: "sessions", Value: formatInt(int64(len(rows))), Detail: "with rollups", Color: lipgloss.Color("75")},
+		}, m.width)),
+		renderSection("Cost Trend", renderSparkRow("daily spend", daily, m.width)),
+		renderSection("Daily Cost", renderBars(daily, m.width)),
+		renderSection("Top Sessions By Cost", renderBars(barRows, m.width)),
+	}, "\n\n")
 }
 
 func (m model) viewTokens() string {
@@ -602,13 +708,22 @@ func (m model) viewTokens() string {
 	}
 
 	return strings.Join([]string{
-		"Token Usage",
-		fmt.Sprintf("  Input: %s   Output: %s   Reasoning: %s   Total: %s", formatTokens(input), formatTokens(output), formatTokens(reasoning), formatTokens(total)),
-		fmt.Sprintf("  Cache read: %s   Cache write: %s   Cache hit rate: %.1f%%", formatTokens(cacheRead), formatTokens(cacheWrite), hitRate),
-		"",
-		"Daily token volume",
-		renderBars(dailyTokenBars(filtered.steps, 20), m.width),
-	}, "\n")
+		renderSection("Token Usage", renderMetricCards([]metricCard{
+			{Label: "total", Value: formatTokens(total), Detail: "all tokens", Color: lipgloss.Color("141")},
+			{Label: "input", Value: formatTokens(input), Detail: "prompt tokens", Color: lipgloss.Color("75")},
+			{Label: "output", Value: formatTokens(output), Detail: "completion", Color: lipgloss.Color("86")},
+			{Label: "reasoning", Value: formatTokens(reasoning), Detail: "reasoning", Color: lipgloss.Color("214")},
+			{Label: "cache read", Value: formatTokens(cacheRead), Detail: "reused input", Color: lipgloss.Color("120")},
+			{Label: "cache write", Value: formatTokens(cacheWrite), Detail: "stored input", Color: lipgloss.Color("111")},
+		}, m.width)),
+		renderSection("Token Mix", strings.Join([]string{
+			renderGauge("input", input, total, m.width),
+			renderGauge("output", output, total, m.width),
+			renderGauge("reasoning", reasoning, total, m.width),
+			renderGauge("cache hit", hitRate, 100, m.width),
+		}, "\n")),
+		renderSection("Daily Token Volume", renderBars(dailyTokenBars(filtered.steps, 20), m.width)),
+	}, "\n\n")
 }
 
 func (m model) viewModels() string {
@@ -626,16 +741,16 @@ func (m model) viewModels() string {
 	}
 
 	return strings.Join([]string{
-		"Models and Providers",
-		"Providers",
-		renderCountBars(topCounts(providers, 10), m.width),
-		"",
-		"Models",
-		renderCountBars(topCounts(models, 15), m.width),
-		"",
-		"Agents",
-		renderCountBars(topCounts(agents, 10), m.width),
-	}, "\n")
+		renderSection("Models And Providers", renderMetricCards([]metricCard{
+			{Label: "providers", Value: formatInt(int64(len(providers))), Detail: "active sources", Color: lipgloss.Color("86")},
+			{Label: "models", Value: formatInt(int64(len(models))), Detail: "model IDs", Color: lipgloss.Color("141")},
+			{Label: "agents", Value: formatInt(int64(len(agents))), Detail: "agent labels", Color: lipgloss.Color("75")},
+			{Label: "messages", Value: formatInt(int64(len(filtered.messages))), Detail: "with metadata", Color: lipgloss.Color("214")},
+		}, m.width)),
+		renderSection("Providers", renderCountBars(topCounts(providers, 10), m.width)),
+		renderSection("Models", renderCountBars(topCounts(models, 15), m.width)),
+		renderSection("Agents", renderCountBars(topCounts(agents, 10), m.width)),
+	}, "\n\n")
 }
 
 func (m model) viewStorage() string {
@@ -670,15 +785,19 @@ func (m model) viewStorage() string {
 	}
 
 	return strings.Join([]string{
-		"Storage Analysis",
-		fmt.Sprintf("  Total part data: %s   Average per session: %s   DB file: %s", formatBytesSI(total), formatBytesSI(avg), formatBytesSI(m.data.DBSizeBytes)),
-		"",
-		"Top sessions by storage",
-		renderBars(topStorage, m.width),
-		"",
-		"Storage by project",
-		renderBars(projectRows, m.width),
-	}, "\n")
+		renderSection("Storage Analysis", renderMetricCards([]metricCard{
+			{Label: "part data", Value: formatBytesSI(total), Detail: "summed parts", Color: lipgloss.Color("120")},
+			{Label: "avg session", Value: formatBytesSI(avg), Detail: "part data", Color: lipgloss.Color("86")},
+			{Label: "DB file", Value: formatBytesSI(m.data.DBSizeBytes), Detail: "sqlite size", Color: lipgloss.Color("214")},
+			{Label: "projects", Value: formatInt(int64(len(projectStorage))), Detail: "with storage", Color: lipgloss.Color("75")},
+		}, m.width)),
+		renderSection("Database Fill", strings.Join([]string{
+			renderGauge("part data", float64(total), float64(m.data.DBSizeBytes), m.width),
+			renderGauge("dead space", float64(m.data.Vacuum.DeadBytes), float64(m.data.DBSizeBytes), m.width),
+		}, "\n")),
+		renderSection("Top Sessions By Storage", renderBars(topStorage, m.width)),
+		renderSection("Storage By Project", renderBars(projectRows, m.width)),
+	}, "\n\n")
 }
 
 func (m model) viewTools() string {
@@ -687,17 +806,18 @@ func (m model) viewTools() string {
 	for _, tool := range filtered.tools {
 		counts[tool.ToolName]++
 	}
+	daily := dailyToolBars(filtered.tools, 20)
 
 	return strings.Join([]string{
-		"Tool Usage",
-		fmt.Sprintf("  Tool calls: %s", formatInt(int64(len(filtered.tools)))),
-		"",
-		"Most used tools",
-		renderCountBars(topCounts(counts, 20), m.width),
-		"",
-		"Tool calls by day",
-		renderBars(dailyToolBars(filtered.tools, 20), m.width),
-	}, "\n")
+		renderSection("Tool Usage", renderMetricCards([]metricCard{
+			{Label: "tool calls", Value: formatInt(int64(len(filtered.tools))), Detail: "range total", Color: lipgloss.Color("111")},
+			{Label: "unique tools", Value: formatInt(int64(len(counts))), Detail: "tool names", Color: lipgloss.Color("86")},
+			{Label: "latest day", Value: latestSuffix(daily), Detail: "calls", Color: lipgloss.Color("214")},
+		}, m.width)),
+		renderSection("Tool Call Pulse", renderSparkRow("calls/day", daily, m.width)),
+		renderSection("Most Used Tools", renderCountBars(topCounts(counts, 20), m.width)),
+		renderSection("Tool Calls By Day", renderBars(daily, m.width)),
+	}, "\n\n")
 }
 
 func (m model) viewCleanup() string {
@@ -726,13 +846,18 @@ func (m model) viewCleanup() string {
 	}
 
 	return strings.Join([]string{
-		"Storage Cleanup",
-		"Deletes remove sessions and cascade to messages/parts. Vacuum is required to shrink the DB file.",
-		fmt.Sprintf("  Archived: %s (%s)   Older than %dd: %s (%s)   Larger than %.0f MB: %s (%s)   Selected: %s (%s)", formatInt(int64(len(archived))), formatBytesSI(totalStorage(archived)), m.ageThreshold, formatInt(int64(len(old))), formatBytesSI(totalStorage(old)), m.sizeThreshold, formatInt(int64(len(large))), formatBytesSI(totalStorage(large)), formatInt(int64(len(selected))), formatBytesSI(totalStorage(selected))),
-		fmt.Sprintf("  Sort: %s", cleanupSortLabels[m.cleanupSort]),
-		"",
+		renderSection("Storage Cleanup", strings.Join([]string{
+			renderMetricCards([]metricCard{
+				{Label: "archived", Value: formatInt(int64(len(archived))), Detail: formatBytesSI(totalStorage(archived)), Color: lipgloss.Color("214")},
+				{Label: "old", Value: formatInt(int64(len(old))), Detail: fmt.Sprintf(">%dd  %s", m.ageThreshold, formatBytesSI(totalStorage(old))), Color: lipgloss.Color("203")},
+				{Label: "large", Value: formatInt(int64(len(large))), Detail: fmt.Sprintf(">%.0f MB  %s", m.sizeThreshold, formatBytesSI(totalStorage(large))), Color: lipgloss.Color("141")},
+				{Label: "selected", Value: formatInt(int64(len(selected))), Detail: formatBytesSI(totalStorage(selected)), Color: lipgloss.Color("86")},
+			}, m.width),
+			mutedStyle.Render("Deletes cascade to messages/parts. Vacuum is required to shrink the DB file."),
+			mutedStyle.Render("Sort: " + cleanupSortLabels[m.cleanupSort]),
+		}, "\n")),
 		renderTable([]string{"Title", "Project", "Storage", "Parts", "Cost", "Age", "Created"}, tableRows, []int{31, 16, 10, 7, 10, 6, 10}, m.cursor-m.offset, selectedRows),
-	}, "\n")
+	}, "\n\n")
 }
 
 func (m model) viewVacuum() string {
@@ -748,19 +873,27 @@ func (m model) viewVacuum() string {
 	}
 
 	return strings.Join([]string{
-		"Vacuum",
-		"After deletes, SQLite keeps freed pages on the freelist. Vacuum rewrites live pages into a compact database.",
-		fmt.Sprintf("  DB file: %s   Live data: %s   Dead space: %s (%.1f%%)   Free disk: %s", formatBytesSI(stats.DBSizeBytes), formatBytesSI(stats.LiveBytes), formatBytesSI(stats.DeadBytes), deadPercent, formatBytesSI(stats.FreeDiskBytes)),
-		fmt.Sprintf("  Page size: %s   Pages: %s   Freelist pages: %s   Auto vacuum: %s", formatBytesSI(stats.PageSize), formatInt(stats.PageCount), formatInt(stats.FreelistCount), formatInt(stats.AutoVacuum)),
-		"",
-		directStatus,
-		"",
-		"Actions",
-		"  v  Direct vacuum: write compacted DB next to the original, swap it in, remove backup.",
-		"  m  RAM disk vacuum: macOS-only, write compacted DB to memory, then swap it in.",
-		"",
-		"Safety: swaps use an on-disk .bak file and restore if copying the compacted database fails.",
-	}, "\n")
+		renderSection("Vacuum", strings.Join([]string{
+			renderMetricCards([]metricCard{
+				{Label: "DB file", Value: formatBytesSI(stats.DBSizeBytes), Detail: "sqlite size", Color: lipgloss.Color("214")},
+				{Label: "live data", Value: formatBytesSI(stats.LiveBytes), Detail: "kept pages", Color: lipgloss.Color("86")},
+				{Label: "dead space", Value: formatBytesSI(stats.DeadBytes), Detail: fmt.Sprintf("%.1f%%", deadPercent), Color: lipgloss.Color("203")},
+				{Label: "free disk", Value: formatBytesSI(stats.FreeDiskBytes), Detail: "available", Color: lipgloss.Color("75")},
+			}, m.width),
+			"After deletes, SQLite keeps freed pages on the freelist. Vacuum rewrites live pages into a compact database.",
+		}, "\n")),
+		renderSection("File Composition", strings.Join([]string{
+			renderGauge("live", float64(stats.LiveBytes), float64(stats.DBSizeBytes), m.width),
+			renderGauge("dead", float64(stats.DeadBytes), float64(stats.DBSizeBytes), m.width),
+		}, "\n")),
+		renderSection("SQLite Pages", fmt.Sprintf("  page size: %s   pages: %s   freelist pages: %s   auto vacuum: %s", formatBytesSI(stats.PageSize), formatInt(stats.PageCount), formatInt(stats.FreelistCount), formatInt(stats.AutoVacuum))),
+		renderSection("Actions", strings.Join([]string{
+			directStatus,
+			"  v  Direct vacuum: write compacted DB next to the original, swap it in, remove backup.",
+			"  m  RAM disk vacuum: macOS-only, write compacted DB to memory, then swap it in.",
+			mutedStyle.Render("Safety: swaps use an on-disk .bak file and restore if copying the compacted database fails."),
+		}, "\n")),
+	}, "\n\n")
 }
 
 func (m model) filtered() filteredData {
